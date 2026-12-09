@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -63,7 +62,16 @@ func main() {
 		fs.Usage()
 		os.Exit(1)
 	}
-	mappings, err := parseMappings(serveSpecs, cfg.forward, cfg.reservedPorts())
+	cfg.setFlags = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { cfg.setFlags[f.Name] = true })
+	networkName := "tailnet"
+	if cfg.tailcat {
+		networkName = "tailcat"
+	}
+	mappings, err := parseMappings(serveSpecs, cfg.forward, networkName, cfg.reservedPorts())
+	if err == nil {
+		err = cfg.checkNetwork(mappings)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -74,18 +82,25 @@ func main() {
 	}
 
 	logger := cfg.logger()
-	srv, err := cfg.createServer(logger)
+	var n network
+	if cfg.tailcat {
+		n, err = newTailcatNetwork(logger, cfg, mappings)
+	} else {
+		var srv *tsnet.Server
+		srv, err = cfg.createServer(logger)
+		n = &tailnetNetwork{logger: logger, cfg: cfg, srv: srv}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating proxy server: %s\n", err)
 		os.Exit(1)
 	}
-	os.Exit(run(logger, cfg, srv, mappings))
+	os.Exit(run(logger, cfg, n, mappings))
 }
 
-// run connects srv to the tailnet and proxies mappings until a signal
-// arrives, then waits for open connections and shuts down. It returns the
-// process exit code.
-func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []mapping) int {
+// run connects to network n and proxies mappings until a signal arrives,
+// then waits for open connections and shuts down. It returns the process exit
+// code.
+func run(logger *slog.Logger, cfg *serveConfig, n network, mappings []mapping) int {
 	// Stop on Ctrl+C and on SIGTERM (what service managers and container
 	// runtimes send).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -101,7 +116,7 @@ func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []ma
 		})
 		return newShutdownBudget(time.Now(), cfg.shutdownTimeout)
 	})
-	defer func() { shutdown(logger, cfg, srv, beginShutdown().logoutDeadline()) }()
+	defer func() { shutdown(logger, cfg, n, beginShutdown().logoutDeadline()) }()
 	// Deferred after shutdown so it runs first: once shutting down, a second
 	// signal exits immediately, also during an early shutdown (a signal while
 	// connecting or a startup error).
@@ -109,7 +124,7 @@ func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []ma
 
 	var health *healthServer
 	if cfg.healthAddr != "" {
-		health = newHealthServer(srv)
+		health = newHealthServer(n.ready)
 		defer health.close()
 		// Serve health checks while connecting, so /healthz answers right away.
 		if err := health.start(logger, cfg.healthAddr); err != nil {
@@ -118,32 +133,30 @@ func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []ma
 		}
 	}
 
-	// Wait for the node to connect before listening, so a bad authkey or an
-	// unreachable control server fails at startup instead of on the first
-	// connection. TLS listeners also need it to get their certificate.
-	logger.Info("Connecting to the tailnet")
+	// Connect and listen before serving, so a bad authkey or an unreachable
+	// control server or relay fails at startup instead of on the first
+	// connection. -up-timeout bounds both.
+	logger.Info("Connecting to " + n.the())
 	upCtx, cancelUp := ctx, context.CancelFunc(func() {})
 	if cfg.upTimeout > 0 {
 		upCtx, cancelUp = context.WithTimeout(ctx, cfg.upTimeout)
 	}
-	status, err := srv.Up(upCtx)
-	cancelUp()
-	switch {
-	case ctx.Err() != nil:
-		logger.Info("Shutting down")
-		return 0
-	case err != nil && errors.Is(upCtx.Err(), context.DeadlineExceeded):
-		logger.Error(fmt.Sprintf("Timed out after %s connecting to the tailnet", cfg.upTimeout))
-		return 1
-	case err != nil:
-		logger.Error("Can't connect to the tailnet", "error", err)
+	defer cancelUp()
+	startupFailed := func(msg string, err error, args ...any) int {
+		switch {
+		case ctx.Err() != nil:
+			logger.Info("Shutting down")
+			return 0
+		case errors.Is(upCtx.Err(), context.DeadlineExceeded):
+			logger.Error(fmt.Sprintf("Timed out after %s connecting to %s", cfg.upTimeout, n.the()), args...)
+		default:
+			logger.Error(msg, append(args, "error", err)...)
+		}
 		return 1
 	}
-	var name string
-	if status.Self != nil {
-		name = strings.TrimSuffix(status.Self.DNSName, ".")
+	if err := n.up(upCtx); err != nil {
+		return startupFailed("Can't connect to "+n.the(), err)
 	}
-	logger.Info("Connected to the tailnet", "name", name, "ips", status.TailscaleIPs)
 
 	listeners := make([]net.Listener, 0, len(mappings))
 	closeListeners := func() {
@@ -152,13 +165,18 @@ func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []ma
 		}
 	}
 	for _, m := range mappings {
-		ln, err := listen(srv, m)
+		ln, err := listen(upCtx, n, m)
 		if err != nil {
 			closeListeners()
-			logger.Error("Can't listen", "mapping", m.String(), "error", err)
-			return 1
+			return startupFailed("Can't listen", err, "mapping", m.String())
 		}
 		listeners = append(listeners, ln)
+	}
+	cancelUp()
+	if err := n.listening(mappings); err != nil {
+		closeListeners()
+		logger.Error("Can't announce the listeners", "error", err)
+		return 1
 	}
 
 	// Mark the proxy ready before watching for shutdown, so the shutdown
@@ -184,7 +202,7 @@ func run(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, mappings []ma
 	for i, m := range mappings {
 		mLogger := logger.With("mapping", m.String())
 		mLogger.Info("Proxy is listening")
-		wg.Go(func() { serve(ctx, mLogger, listeners[i], dialer(srv, m), &conns) })
+		wg.Go(func() { serve(ctx, mLogger, listeners[i], dialer(n, m), &conns) })
 	}
 	wg.Wait()
 
@@ -305,26 +323,12 @@ func (t *connTracker) wait(timeout time.Duration) bool {
 	}
 }
 
-// shutdown disconnects from the tailnet. Ephemeral nodes log out first so the
-// control server removes them right away; otherwise the device lingers until
-// it times out and a restarted proxy gets a suffixed name like "plex-1".
-// Logging out gives up at logoutDeadline.
-func shutdown(logger *slog.Logger, cfg *serveConfig, srv *tsnet.Server, logoutDeadline time.Time) {
-	if cfg.ephemeral() {
-		ctx, cancel := context.WithDeadline(context.Background(), logoutDeadline)
-		defer cancel()
-		if lc, err := srv.LocalClient(); err != nil {
-			logger.Warn("Can't get tailscale local client to log out", "error", err)
-		} else if err := lc.Logout(ctx); err != nil {
-			logger.Warn("Error logging out ephemeral node", "error", err)
-		}
-	}
-	// Close also flushes tailscale logs.
-	if err := srv.Close(); err != nil {
-		logger.Warn("Error shutting down tailscale", "error", err)
-	}
+// shutdown leaves network n, giving up on logging out at logoutDeadline,
+// and removes temporary files.
+func shutdown(logger *slog.Logger, cfg *serveConfig, n network, logoutDeadline time.Time) {
+	n.close(logoutDeadline)
 	if err := cfg.cleanup(); err != nil {
-		logger.Warn("Error removing temporary directory", "error", err)
+		logger.Warn("Error removing temporary files", "error", err)
 	}
 }
 

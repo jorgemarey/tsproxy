@@ -60,6 +60,37 @@ $ tsproxy --hostname app -serve 80=127.0.0.1:8080 -forward 5432=db:5432
 
 Unix socket paths can't contain `=` or end in `,tls`.
 
+## Tailcat (experimental)
+
+With `-tailcat`, the proxy uses [tailcat](https://tailscale.com/tailcat) instead of a tailnet: the same encrypted connections and NAT traversal, but **no Tailscale account, tailnet or authkey**. Instead of a device name, this proxy gets a **tailcat address** (`tc…`), and anyone who has the address can connect.
+
+```
+# Share a local web app. The address is printed alone on stdout:
+$ tsproxy -tailcat -serve 8080=127.0.0.1:8080
+tcpGFwWCAGbU…
+
+# Connect from anywhere with the tailcat CLI…
+$ tailcat forward tcpGFwWCAGbU… 8080
+
+# …or with another tsproxy, e.g. as a sidecar
+$ tsproxy -tailcat -forward 8080=tcpGFwWCAGbU…:8080
+```
+
+- **One address, several ports.** All `-serve` mappings share this proxy's address, and clients pick the ports they need.
+- **`-forward` mappings** take the address of another tsproxy or `tailcat serve` as their `HOST`: `-forward [LISTEN=]TAILCAT_ADDRESS:PORT`.
+- **Not supported:** `,tls` (there are no certificates or names, and connections are already encrypted end to end), and the tailnet options `-authkey`, `-authkey-file`, `-hostname`, `-tags`, `-control-url`, `-webui` and `-no-log-upload`. `TS_AUTHKEY` is ignored.
+
+**The address is a password.** It contains the keys needed to connect, so share it like one:
+
+- It's printed **alone on stdout**, apart from the logs on stderr, so scripts can read it. Supervisors usually store stdout in the logs too, so `-tailcat-addr-file FILE` writes it to a file (`0600`) instead. Logs only show the first characters.
+- Without `-dir`, every run gets a **new address**, which stops working when the proxy exits. The address file is then removed on exit.
+- With `-dir`, the key is saved there (`tailcat-server.private.json`) and the **address stays the same** across restarts, until you delete the key. It uses the format of `tailcat genkey`, so keys can be moved between tailcat and tsproxy.
+- `-tailcat-allow nodekey:…,nodekey:…` only lets those clients connect, even if the address leaks. A client's key is printed by `tailcat genkey --client`, or logged by a tsproxy with `-forward` mappings and `-dir` (saved as `tailcat-client.private.json`, so it stays the same).
+
+**Relays.** Connections go directly between the two sides when NAT traversal works, and through a relay otherwise. By default, tailcat uses Tailscale's free public relays, which are rate-limited, keep metadata logs and aren't meant for high throughput. `-tailcat-derpmap-url` points to a DERP map listing your own relays ([derper](https://github.com/tailscale/tailscale/tree/main/cmd/derper)).
+
+tailcat is at version 0.x, and so is this mode: options and behavior may change.
+
 ## Ephemeral and persistent devices
 
 By default the proxy joins the tailnet as an **ephemeral** device: its state is kept in memory, and on shutdown it logs out so the device is removed from the tailnet right away. Every start registers a new device (with a new tailnet IP), so:
@@ -109,7 +140,7 @@ Like the regular Tailscale client, tsproxy uploads its Tailscale logs to Tailsca
 `-health-addr` (e.g. `127.0.0.1:9002`) serves HTTP health checks for supervisors and load balancers:
 
 - `/healthz` answers `200` while the process is running.
-- `/readyz` answers `200` once the proxy is listening and the device is connected to the tailnet, and `503` otherwise, including while shutting down.
+- `/readyz` answers `200` once the proxy is listening and the device is connected to the tailnet (with `-tailcat`, once it's listening), and `503` otherwise, including while shutting down.
 
 ## Startup and shutdown
 

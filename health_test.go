@@ -9,9 +9,8 @@ import (
 )
 
 func TestHealthServer(t *testing.T) {
-	h := newHealthServer(nil)
-	state, stateErr := "Running", error(nil)
-	h.backendState = func(context.Context) (string, error) { return state, stateErr }
+	var readyErr error
+	h := newHealthServer(func(context.Context) error { return readyErr })
 
 	get := func(path string) int {
 		rec := httptest.NewRecorder()
@@ -31,17 +30,12 @@ func TestHealthServer(t *testing.T) {
 		t.Errorf("/readyz while listening and running = %d, want 200", code)
 	}
 
-	state = "Starting"
+	readyErr = errors.New("tailscale is Starting")
 	if code := get("/readyz"); code != http.StatusServiceUnavailable {
-		t.Errorf("/readyz while tailscale is starting = %d, want 503", code)
+		t.Errorf("/readyz while the network isn't ready = %d, want 503", code)
 	}
 
-	state, stateErr = "", errors.New("boom")
-	if code := get("/readyz"); code != http.StatusServiceUnavailable {
-		t.Errorf("/readyz when the state can't be read = %d, want 503", code)
-	}
-
-	state, stateErr = "Running", nil
+	readyErr = nil
 	h.listening.Store(false) // shutting down
 	if code := get("/readyz"); code != http.StatusServiceUnavailable {
 		t.Errorf("/readyz while shutting down = %d, want 503", code)

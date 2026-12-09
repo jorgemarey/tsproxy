@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -36,10 +37,17 @@ MAPPING arguments are the same as -serve. At least one mapping is required.
   127.0.0.1), HOST:PORT or unix:/path/to.sock; it defaults to 127.0.0.1
   and the tailnet port.
 
+With -tailcat (experimental), tailcat is used instead of a tailnet: no
+Tailscale account or authkey is needed. -serve mappings listen on this
+proxy's tailcat address, which is printed alone on stdout (or written to
+-tailcat-addr-file), and the HOST of -forward mappings is the tailcat
+address of another proxy or "tailcat serve". ",tls" isn't supported.
+
 Examples:
   tsproxy -hostname plex 127.0.0.1:32400
   tsproxy -hostname web -serve 80=127.0.0.1:8080 -serve 443=127.0.0.1:8080,tls
   tsproxy -hostname app -serve 9000=unix:/run/app.sock -forward 5432=db:5432 -forward unix:/tmp/redis.sock=cache:6379
+  tsproxy -tailcat -serve 8080=127.0.0.1:8080 -forward 5432=tcXXXX:5432
 
 Options:
 `
@@ -77,9 +85,19 @@ type serveConfig struct {
 	serve           stringList
 	forward         stringList
 
-	// tempDir is the temporary tsnet directory used by ephemeral nodes. It is
-	// removed by cleanup.
+	tailcat           bool
+	tailcatAddrFile   string
+	tailcatAllow      string
+	tailcatDERPMapURL string
+
+	// setFlags are the flags given on the command line.
+	setFlags map[string]bool
+
+	// tempDir is the temporary tsnet directory used by ephemeral nodes.
 	tempDir string
+	// cleanupFiles are other files to remove on exit. They are only added
+	// during startup, before the shutdown watchdog can call cleanup.
+	cleanupFiles []string
 }
 
 func (c *serveConfig) configureByFlags(fs *flag.FlagSet) {
@@ -87,16 +105,20 @@ func (c *serveConfig) configureByFlags(fs *flag.FlagSet) {
 		fmt.Fprint(fs.Output(), usage)
 		fs.PrintDefaults()
 	}
-	fs.Var(&c.serve, "serve", "Serve a local service on the tailnet: [PORT=]DEST[,tls]. Can be repeated")
-	fs.Var(&c.forward, "forward", "Forward a tailnet service to a local listener: [LISTEN=]HOST:PORT. Can be repeated")
+	fs.Var(&c.serve, "serve", "Serve a local service on the tailnet (or tailcat): [PORT=]DEST[,tls]. Can be repeated")
+	fs.Var(&c.forward, "forward", "Forward a tailnet (or tailcat) service to a local listener: [LISTEN=]HOST:PORT. Can be repeated")
+	fs.BoolVar(&c.tailcat, "tailcat", false, "Use tailcat instead of a tailnet, without a Tailscale account or authkey. Experimental")
+	fs.StringVar(&c.tailcatAddrFile, "tailcat-addr-file", "", "With -tailcat, write this proxy's tailcat address to this file instead of printing it to stdout. Removed on exit unless -dir keeps the address stable")
+	fs.StringVar(&c.tailcatAllow, "tailcat-allow", "", "With -tailcat, comma-separated client keys (nodekey:<hex>) allowed to connect to -serve mappings. If empty, anyone with the address can connect")
+	fs.StringVar(&c.tailcatDERPMapURL, "tailcat-derpmap-url", "", "With -tailcat, URL of the DERP map listing the relays to use, instead of tailcat's public ones")
 	fs.BoolVar(&c.version, "version", false, "Prints program version")
 	fs.StringVar(&c.hostname, "hostname", "", "Name for the device this proxy represents")
 	fs.StringVar(&c.authKey, "authkey", "", "Tailscale device authkey (defaults to the TS_AUTHKEY environment variable)")
 	fs.StringVar(&c.authKeyFile, "authkey-file", "", "File containing the Tailscale device authkey. Avoids exposing the key in the process arguments or environment")
 	fs.StringVar(&c.tags, "tags", "", "Comma-separated tags to advertise for the device, e.g. tag:proxy,tag:web. Required when the authkey is an OAuth client secret")
-	fs.StringVar(&c.storageDir, "dir", "", "State storage directory. If set, the device is persistent and keeps its identity across restarts. If not, it is ephemeral and removed from the tailnet on shutdown")
+	fs.StringVar(&c.storageDir, "dir", "", "State storage directory. If set, the device is persistent and keeps its identity across restarts (with -tailcat, its tailcat address). If not, it is ephemeral and removed from the tailnet on shutdown (with -tailcat, the address changes on every run)")
 	fs.StringVar(&c.controlURL, "control-url", "", "Set if the coordination server is not the default")
-	fs.DurationVar(&c.upTimeout, "up-timeout", time.Minute, "How long to wait for the device to connect to the tailnet before exiting. 0 waits forever")
+	fs.DurationVar(&c.upTimeout, "up-timeout", time.Minute, "How long to wait for the device to connect to the tailnet (or tailcat) before exiting. 0 waits forever")
 	fs.DurationVar(&c.shutdownTimeout, "shutdown-timeout", 5*time.Second, "Total time to shut down: open connections get until 1s before it to finish (half of it if shorter), then they are closed and the device leaves the tailnet. Set it below your supervisor's kill timeout. Exits with status 1 if it's exceeded, and a second signal exits immediately")
 	fs.StringVar(&c.healthAddr, "health-addr", "", "Address to serve HTTP health checks on, e.g. 127.0.0.1:9002: /healthz (process is up) and /readyz (proxy is listening and connected to the tailnet). Disabled if empty")
 	fs.BoolVar(&c.webUI, "webui", false, fmt.Sprintf("Run the Tailscale web interface for this device on tailnet port %d", webUIPort))
@@ -127,12 +149,12 @@ func (c *serveConfig) createServer(log *slog.Logger) (*tsnet.Server, error) {
 		RunWebClient:  c.webUI,
 		AdvertiseTags: tags,
 		// Messages for the user, like the node's state or a login URL.
-		UserLogf: slogf(log, slog.LevelInfo),
+		UserLogf: slogf(log, "tailscale", slog.LevelInfo),
 	}
 	// Tailscale's backend logs are verbose, so only show them for debugging.
 	// Formatting them is skipped entirely at other levels.
 	if log.Enabled(context.Background(), slog.LevelDebug) {
-		srv.Logf = slogf(log, slog.LevelDebug)
+		srv.Logf = slogf(log, "tailscale", slog.LevelDebug)
 	}
 	if c.noLogUpload {
 		envknob.SetNoLogsNoSupport()
@@ -224,17 +246,68 @@ func (c *serveConfig) ephemeral() bool {
 	return c.storageDir == ""
 }
 
-// cleanup removes the temporary directory created for an ephemeral node.
-func (c *serveConfig) cleanup() error {
-	if c.tempDir == "" {
-		return nil
-	}
-	return os.RemoveAll(c.tempDir)
+// removeOnCleanup adds a file for cleanup to remove. It must only be called
+// during startup.
+func (c *serveConfig) removeOnCleanup(path string) {
+	c.cleanupFiles = append(c.cleanupFiles, path)
 }
 
-// slogf adapts logger to the printf-style loggers used by tailscale.
-func slogf(log *slog.Logger, level slog.Level) logger.Logf {
-	log = log.With("component", "tailscale")
+// cleanup removes the temporary directory created for an ephemeral node and
+// the files added with removeOnCleanup.
+func (c *serveConfig) cleanup() error {
+	var errs []error
+	if c.tempDir != "" {
+		errs = append(errs, os.RemoveAll(c.tempDir))
+	}
+	for _, f := range c.cleanupFiles {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// tailnetOnlyFlags are the flags that don't apply with -tailcat.
+var tailnetOnlyFlags = []string{"authkey", "authkey-file", "hostname", "tags", "control-url", "webui", "no-log-upload"}
+
+// checkNetwork checks that the flags and mappings apply to the network in
+// use: the tailnet, or tailcat with -tailcat.
+func (c *serveConfig) checkNetwork(mappings []mapping) error {
+	if c.tailcat {
+		for _, f := range tailnetOnlyFlags {
+			if c.setFlags[f] {
+				return fmt.Errorf("-%s can't be used with -tailcat", f)
+			}
+		}
+	} else {
+		for f := range c.setFlags {
+			if strings.HasPrefix(f, "tailcat-") {
+				return fmt.Errorf("-%s requires -tailcat", f)
+			}
+		}
+	}
+	for _, m := range mappings {
+		if m.dir == inbound {
+			if c.tailcat && m.tls {
+				return fmt.Errorf("-serve mapping %q: %s isn't supported with -tailcat", m, tlsSuffix)
+			}
+			continue
+		}
+		host, _, _ := net.SplitHostPort(m.dest.address)
+		switch {
+		case c.tailcat && !isTailcatAddr(host):
+			return fmt.Errorf("-forward mapping %q: with -tailcat, the destination must be TAILCAT_ADDRESS:PORT", m)
+		case !c.tailcat && isTailcatAddr(host):
+			return fmt.Errorf("-forward mapping %q: the destination is a tailcat address, which requires -tailcat", m)
+		}
+	}
+	return nil
+}
+
+// slogf adapts logger to the printf-style loggers used by tailscale and
+// tailcat, tagging the messages with component.
+func slogf(log *slog.Logger, component string, level slog.Level) logger.Logf {
+	log = log.With("component", component)
 	return func(format string, args ...any) {
 		log.Log(context.Background(), level, strings.TrimSpace(fmt.Sprintf(format, args...)))
 	}

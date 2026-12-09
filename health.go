@@ -10,38 +10,24 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
-
-	"tailscale.com/ipn"
-	"tailscale.com/tsnet"
 )
 
 // healthServer serves health checks over HTTP:
 //   - /healthz answers 200 while the process is running.
-//   - /readyz answers 200 while the proxy is listening and the device is
-//     connected to the tailnet, and 503 otherwise, including during shutdown.
+//   - /readyz answers 200 while the proxy is listening and the network is
+//     usable (connected to the tailnet), and 503 otherwise, including during
+//     shutdown.
 type healthServer struct {
 	// listening is set once all listeners are open and cleared on shutdown.
 	listening atomic.Bool
-	// backendState returns the tailscale backend state, e.g. "Running".
-	backendState func(ctx context.Context) (string, error)
+	// ready reports whether the network is usable.
+	ready func(ctx context.Context) error
 
 	http *http.Server
 }
 
-func newHealthServer(srv *tsnet.Server) *healthServer {
-	h := &healthServer{
-		backendState: func(ctx context.Context) (string, error) {
-			lc, err := srv.LocalClient()
-			if err != nil {
-				return "", err
-			}
-			st, err := lc.StatusWithoutPeers(ctx)
-			if err != nil {
-				return "", err
-			}
-			return st.BackendState, nil
-		},
-	}
+func newHealthServer(ready func(ctx context.Context) error) *healthServer {
+	h := &healthServer{ready: ready}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
@@ -58,13 +44,8 @@ func (h *healthServer) readyz(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	state, err := h.backendState(ctx)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("not ready: can't get tailscale state: %v", err), http.StatusServiceUnavailable)
-		return
-	}
-	if state != ipn.Running.String() {
-		http.Error(w, fmt.Sprintf("not ready: tailscale is %s", state), http.StatusServiceUnavailable)
+	if err := h.ready(ctx); err != nil {
+		http.Error(w, fmt.Sprintf("not ready: %v", err), http.StatusServiceUnavailable)
 		return
 	}
 	io.WriteString(w, "ok\n")

@@ -110,17 +110,17 @@ func parseInbound(s string) (mapping, error) {
 	}
 	var err error
 	if m.dest, err = parseEndpoint(dest); err != nil {
-		return mapping{}, fmt.Errorf("tailnet mapping %q: %w", s, err)
+		return mapping{}, fmt.Errorf("-serve mapping %q: %w", s, err)
 	}
 
 	var port int
 	switch {
 	case hasPort:
 		if port, err = parsePort(listenPort); err != nil {
-			return mapping{}, fmt.Errorf("tailnet mapping %q: invalid tailnet port: %w", s, err)
+			return mapping{}, fmt.Errorf("-serve mapping %q: invalid tailnet port: %w", s, err)
 		}
 	case m.dest.network == "unix":
-		return mapping{}, fmt.Errorf("tailnet mapping %q: a tailnet port is required for unix sockets, e.g. 80=%s", s, dest)
+		return mapping{}, fmt.Errorf("-serve mapping %q: a tailnet port is required for unix sockets, e.g. 80=%s", s, dest)
 	default:
 		port = endpointPort(m.dest)
 	}
@@ -133,7 +133,7 @@ func parseInbound(s string) (mapping, error) {
 // unix:/path. LISTEN defaults to 127.0.0.1 and the tailnet port.
 func parseOutbound(s string) (mapping, error) {
 	if strings.HasSuffix(s, tlsSuffix) {
-		return mapping{}, fmt.Errorf("local mapping %q: %s is only supported when listening on the tailnet", s, tlsSuffix)
+		return mapping{}, fmt.Errorf("-forward mapping %q: %s is only supported by -serve", s, tlsSuffix)
 	}
 	m := mapping{dir: outbound}
 
@@ -143,10 +143,10 @@ func parseOutbound(s string) (mapping, error) {
 	}
 	var err error
 	if m.dest, err = parseEndpoint(dest); err != nil {
-		return mapping{}, fmt.Errorf("local mapping %q: %w", s, err)
+		return mapping{}, fmt.Errorf("-forward mapping %q: %w", s, err)
 	}
 	if m.dest.network != "tcp" {
-		return mapping{}, fmt.Errorf("local mapping %q: the destination must be a tailnet HOST:PORT", s)
+		return mapping{}, fmt.Errorf("-forward mapping %q: the destination must be a tailnet HOST:PORT", s)
 	}
 
 	switch {
@@ -155,12 +155,12 @@ func parseOutbound(s string) (mapping, error) {
 	case !strings.HasPrefix(listen, unixPrefix) && !strings.Contains(listen, ":"):
 		port, err := parsePort(listen)
 		if err != nil {
-			return mapping{}, fmt.Errorf("local mapping %q: invalid listen port: %w", s, err)
+			return mapping{}, fmt.Errorf("-forward mapping %q: invalid listen port: %w", s, err)
 		}
 		m.listen = endpoint{network: "tcp", address: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	default:
 		if m.listen, err = parseEndpoint(listen); err != nil {
-			return mapping{}, fmt.Errorf("local mapping %q: %w", s, err)
+			return mapping{}, fmt.Errorf("-forward mapping %q: %w", s, err)
 		}
 	}
 	return m, nil

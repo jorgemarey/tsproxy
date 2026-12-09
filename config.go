@@ -19,19 +19,18 @@ import (
 
 const usage = `Usage: tsproxy [options] [MAPPING...]
 
-Exposes local services on the tailnet (-tailnet) and tailnet services
-locally (-local). Both options can be repeated, and are named after where
-the mapping listens. MAPPING arguments are the same as -tailnet. At least
-one mapping is required.
+Serves local services on the tailnet (-serve) and forwards tailnet
+services to local listeners (-forward). Both options can be repeated, and
+MAPPING arguments are the same as -serve. At least one mapping is required.
 
--tailnet, listen on the tailnet and connect to a local service:
+-serve, listen on the tailnet and connect to a local service:
 [PORT=]DEST[,tls]
   DEST is HOST:PORT or unix:/path/to.sock. PORT is the port on the tailnet;
   it defaults to DEST's port and is required for unix sockets. With ",tls"
   the port serves TLS using the device's Tailscale certificate (HTTPS and
   MagicDNS must be enabled in the tailnet).
 
--local, listen locally and connect to a tailnet service:
+-forward, listen locally and connect to a tailnet service:
 [LISTEN=]HOST:PORT
   HOST:PORT is an address on the tailnet. LISTEN is a PORT (bound to
   127.0.0.1), HOST:PORT or unix:/path/to.sock; it defaults to 127.0.0.1
@@ -39,16 +38,16 @@ one mapping is required.
 
 Examples:
   tsproxy -hostname plex 127.0.0.1:32400
-  tsproxy -hostname web -tailnet 80=127.0.0.1:8080 -tailnet 443=127.0.0.1:8080,tls
-  tsproxy -hostname app -tailnet 9000=unix:/run/app.sock -local 5432=db:5432 -local unix:/tmp/redis.sock=cache:6379
+  tsproxy -hostname web -serve 80=127.0.0.1:8080 -serve 443=127.0.0.1:8080,tls
+  tsproxy -hostname app -serve 9000=unix:/run/app.sock -forward 5432=db:5432 -forward unix:/tmp/redis.sock=cache:6379
 
 Options:
 `
 
-// tailnetSpecs returns the specs of the mappings listening on the tailnet:
-// the -tailnet options followed by the MAPPING arguments.
-func (c *serveConfig) tailnetSpecs(args []string) []string {
-	return slices.Concat([]string(c.tailnet), args)
+// serveSpecs returns the specs of the -serve mappings: the -serve options
+// followed by the MAPPING arguments.
+func (c *serveConfig) serveSpecs(args []string) []string {
+	return slices.Concat([]string(c.serve), args)
 }
 
 // webUIPort is the tailnet port of the Tailscale web interface (-webui).
@@ -75,8 +74,8 @@ type serveConfig struct {
 	webUI           bool
 	tags            string
 	logLevel        slog.Level
-	tailnet         stringList
-	local           stringList
+	serve           stringList
+	forward         stringList
 
 	// tempDir is the temporary tsnet directory used by ephemeral nodes. It is
 	// removed by cleanup.
@@ -88,8 +87,8 @@ func (c *serveConfig) configureByFlags(fs *flag.FlagSet) {
 		fmt.Fprint(fs.Output(), usage)
 		fs.PrintDefaults()
 	}
-	fs.Var(&c.tailnet, "tailnet", "Expose a local service on the tailnet: [PORT=]DEST[,tls]. Can be repeated")
-	fs.Var(&c.local, "local", "Expose a tailnet service locally: [LISTEN=]HOST:PORT. Can be repeated")
+	fs.Var(&c.serve, "serve", "Serve a local service on the tailnet: [PORT=]DEST[,tls]. Can be repeated")
+	fs.Var(&c.forward, "forward", "Forward a tailnet service to a local listener: [LISTEN=]HOST:PORT. Can be repeated")
 	fs.BoolVar(&c.version, "version", false, "Prints program version")
 	fs.StringVar(&c.hostname, "hostname", "", "Name for the device this proxy represents")
 	fs.StringVar(&c.authKey, "authkey", "", "Tailscale device authkey (defaults to the TS_AUTHKEY environment variable)")

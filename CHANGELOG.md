@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **`-serve [PORT=]DEST[,tls]`** (repeatable), the counterpart of `-forward`: it serves a local service on the tailnet. Mapping arguments still work and mean the same as `-serve`.
+- **`-tailcat` (experimental)** uses [tailcat](https://tailscale.com/tailcat) instead of a tailnet, without a Tailscale account or authkey. `-serve` mappings listen on this proxy's tailcat address, printed alone on stdout. `-forward` mappings connect to other tailcat addresses. With `-dir`, the address stays the same across restarts.
+  - `-tailcat-addr-file` writes the address to a file instead of stdout.
+  - `-tailcat-allow` only lets the given client keys connect.
+  - `-tailcat-derpmap-url` uses your own relays.
 
 ### Changed
 

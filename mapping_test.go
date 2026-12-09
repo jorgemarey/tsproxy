@@ -102,7 +102,7 @@ func TestParseMappingsDuplicates(t *testing.T) {
 		{name: "same local socket", out: []string{"unix:/tmp/a.sock=db:5432", "unix:/tmp/a.sock=other:6379"}, wantErr: true},
 	}
 	for _, tt := range tests {
-		got, err := parseMappings(tt.in, tt.out, tt.reserved)
+		got, err := parseMappings(tt.in, tt.out, "tailnet", tt.reserved)
 		if tt.wantErr != (err != nil) || len(got) != tt.wantMappings {
 			t.Errorf("%s: parseMappings() = %d mappings, %v; want %d mappings, error %v", tt.name, len(got), err, tt.wantMappings, tt.wantErr)
 		}

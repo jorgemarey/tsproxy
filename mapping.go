@@ -8,8 +8,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-
-	"tailscale.com/tsnet"
 )
 
 const (
@@ -47,17 +45,29 @@ type mapping struct {
 	listen endpoint
 	dest   endpoint
 	tls    bool
+	// network names the network side in String, e.g. "tailnet".
+	network string
 }
 
 func (m mapping) String() string {
 	switch {
 	case m.dir == outbound:
-		return fmt.Sprintf("%s -> tailnet %s", m.listen, m.dest)
+		return fmt.Sprintf("%s -> %s %s", m.listen, m.network, redactTailcatAddr(m.dest.String()))
 	case m.tls:
-		return fmt.Sprintf("tailnet %s (tls) -> %s", m.listen, m.dest)
+		return fmt.Sprintf("%s %s (tls) -> %s", m.network, m.listen, m.dest)
 	default:
-		return fmt.Sprintf("tailnet %s -> %s", m.listen, m.dest)
+		return fmt.Sprintf("%s %s -> %s", m.network, m.listen, m.dest)
 	}
+}
+
+// redactTailcatAddr shortens a tailcat address in HOST:PORT, so logs don't
+// contain the whole address, which works as a password.
+func redactTailcatAddr(hostPort string) string {
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil || !strings.HasPrefix(host, "tc") || len(host) <= 12 {
+		return hostPort
+	}
+	return net.JoinHostPort(host[:12]+"…", port)
 }
 
 // parsePort parses a port number or service name, rejecting port 0.
@@ -167,9 +177,10 @@ func parseOutbound(s string) (mapping, error) {
 }
 
 // parseMappings parses inbound and outbound mapping specs and checks that no
-// two of them listen on the same address. reservedPorts are tailnet ports
-// already in use by the device itself.
-func parseMappings(inboundSpecs, outboundSpecs []string, reservedPorts map[int]string) ([]mapping, error) {
+// two of them listen on the same address. network names the network side,
+// e.g. "tailnet", and reservedPorts are its ports already in use by the
+// device itself.
+func parseMappings(inboundSpecs, outboundSpecs []string, network string, reservedPorts map[int]string) ([]mapping, error) {
 	var mappings []mapping
 	for _, s := range inboundSpecs {
 		m, err := parseInbound(s)
@@ -186,6 +197,9 @@ func parseMappings(inboundSpecs, outboundSpecs []string, reservedPorts map[int]s
 		mappings = append(mappings, m)
 	}
 
+	for i := range mappings {
+		mappings[i].network = network
+	}
 	seen := map[string]mapping{}
 	for _, m := range mappings {
 		if m.dir == inbound {
@@ -202,13 +216,12 @@ func parseMappings(inboundSpecs, outboundSpecs []string, reservedPorts map[int]s
 	return mappings, nil
 }
 
-// listen opens the listener for m.
-func listen(srv *tsnet.Server, m mapping) (net.Listener, error) {
+// listen opens the listener for m: on network n for inbound mappings, and
+// locally for outbound ones.
+func listen(ctx context.Context, n network, m mapping) (net.Listener, error) {
 	switch {
-	case m.dir == inbound && m.tls:
-		return srv.ListenTLS("tcp", m.listen.address)
 	case m.dir == inbound:
-		return srv.Listen("tcp", m.listen.address)
+		return n.listen(ctx, m)
 	case m.listen.network == "unix":
 		return listenUnix(m.listen.address)
 	default:
@@ -235,11 +248,11 @@ func listenUnix(path string) (net.Listener, error) {
 type dialFunc func(ctx context.Context) (net.Conn, error)
 
 // dialer returns the function connecting to m's destination: locally for
-// inbound mappings and through the tailnet for outbound ones.
-func dialer(srv *tsnet.Server, m mapping) dialFunc {
+// inbound mappings and through network n for outbound ones.
+func dialer(n network, m mapping) dialFunc {
 	if m.dir == outbound {
 		return func(ctx context.Context) (net.Conn, error) {
-			return srv.Dial(ctx, m.dest.network, m.dest.address)
+			return n.dial(ctx, m.dest.address)
 		}
 	}
 	var d net.Dialer

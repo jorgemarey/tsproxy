@@ -100,18 +100,18 @@ func tcpDialer(addr string) dialFunc {
 
 func TestParseArgs(t *testing.T) {
 	tests := []struct {
-		args      []string
-		wantPos   []string
-		wantLocal []string
-		// wantTailnet is the -tailnet options; tailnetSpecs adds wantPos.
-		wantTailnet []string
+		args        []string
+		wantPos     []string
+		wantForward []string
+		// wantServe is the -serve options; serveSpecs adds wantPos.
+		wantServe []string
 	}{
 		{args: []string{"a:1"}, wantPos: []string{"a:1"}},
-		{args: []string{"-local", "db:5432", "a:1"}, wantPos: []string{"a:1"}, wantLocal: []string{"db:5432"}},
-		{args: []string{"a:1", "-local", "db:5432", "b:2", "-local=c:3"}, wantPos: []string{"a:1", "b:2"}, wantLocal: []string{"db:5432", "c:3"}},
-		{args: []string{"a:1", "--", "-local", "b:2"}, wantPos: []string{"a:1", "-local", "b:2"}},
+		{args: []string{"-forward", "db:5432", "a:1"}, wantPos: []string{"a:1"}, wantForward: []string{"db:5432"}},
+		{args: []string{"a:1", "-forward", "db:5432", "b:2", "-forward=c:3"}, wantPos: []string{"a:1", "b:2"}, wantForward: []string{"db:5432", "c:3"}},
+		{args: []string{"a:1", "--", "-forward", "b:2"}, wantPos: []string{"a:1", "-forward", "b:2"}},
 		{args: []string{}, wantPos: nil},
-		{args: []string{"-tailnet", "80=a:8080", "b:2", "-local", "db:5432", "-tailnet=c:3"}, wantPos: []string{"b:2"}, wantTailnet: []string{"80=a:8080", "c:3"}, wantLocal: []string{"db:5432"}},
+		{args: []string{"-serve", "80=a:8080", "b:2", "-forward", "db:5432", "-serve=c:3"}, wantPos: []string{"b:2"}, wantServe: []string{"80=a:8080", "c:3"}, wantForward: []string{"db:5432"}},
 	}
 	for _, tt := range tests {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -122,11 +122,11 @@ func TestParseArgs(t *testing.T) {
 			t.Errorf("parseArgs(%q): %v", tt.args, err)
 			continue
 		}
-		if !slices.Equal(got, tt.wantPos) || !slices.Equal([]string(cfg.local), tt.wantLocal) {
-			t.Errorf("parseArgs(%q) = %q, local %q; want %q, local %q", tt.args, got, cfg.local, tt.wantPos, tt.wantLocal)
+		if !slices.Equal(got, tt.wantPos) || !slices.Equal([]string(cfg.forward), tt.wantForward) {
+			t.Errorf("parseArgs(%q) = %q, forward %q; want %q, forward %q", tt.args, got, cfg.forward, tt.wantPos, tt.wantForward)
 		}
-		if want := slices.Concat(tt.wantTailnet, tt.wantPos); !slices.Equal(cfg.tailnetSpecs(got), want) {
-			t.Errorf("parseArgs(%q): tailnetSpecs = %q, want %q", tt.args, cfg.tailnetSpecs(got), want)
+		if want := slices.Concat(tt.wantServe, tt.wantPos); !slices.Equal(cfg.serveSpecs(got), want) {
+			t.Errorf("parseArgs(%q): serveSpecs = %q, want %q", tt.args, cfg.serveSpecs(got), want)
 		}
 	}
 }
